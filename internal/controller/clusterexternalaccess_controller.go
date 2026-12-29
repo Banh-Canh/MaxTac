@@ -294,6 +294,12 @@ func (r *ClusterExternalAccessReconciler) Reconcile(ctx context.Context, req ctr
 		}
 	}
 
+	// Prune any owned NetworkPolicies that no longer match the current spec (e.g., changed targetCIDRs or direction).
+	if err := r.pruneStaleNetworkPolicies(ctx, clusterexternalaccess, deployedNetpols); err != nil {
+		logger.Logger.Error("Error pruning stale NetworkPolicies.", slog.Any("error", err))
+		return ctrl.Result{}, err
+	}
+
 	// Set access ready status
 	// Update netpols in status
 	finalNetpols, err := r.reconcileNetpolStatus(ctx, clusterexternalaccess, deployedNetpols)
