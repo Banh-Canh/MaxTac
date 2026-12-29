@@ -168,6 +168,28 @@ func (r *ExternalAccessReconciler) reconcileResource(
 
 		return nil
 	}
+	if !disableOwnerRef {
+		if ctrlRef := metav1.GetControllerOf(existingResource); ctrlRef != nil && ctrlRef.UID != owner.GetUID() {
+			conflictErr := fmt.Errorf(
+				"resource %s/%s is already controlled by %s/%s",
+				existingResource.GetNamespace(),
+				existingResource.GetName(),
+				ctrlRef.Kind,
+				ctrlRef.Name,
+			)
+			logger.Logger.Warn("Skipping update of resource controlled by another owner.", slog.Any("error", conflictErr))
+			if condErr := r.setCondition(
+				owner,
+				reflect.TypeOf(resource).Elem().Name()+"DeployReady",
+				reflect.TypeOf(resource).Elem().Name()+"OwnerConflict",
+				conflictErr.Error(),
+				metav1.ConditionFalse,
+			); condErr != nil {
+				logger.Logger.Error("Failed to set conditions.", slog.Any("error", condErr))
+			}
+			return conflictErr
+		}
+	}
 	// Merge labels and annotations
 	existingLabels := existingResource.GetLabels()
 	if existingLabels == nil {
@@ -369,6 +391,45 @@ func (r *ExternalAccessReconciler) cleanupOrphanedNetworkPolicies(
 			}
 		}
 		// If err is nil, the service exists, so we do nothing to this NetworkPolicy.
+	}
+	return nil
+}
+
+func (r *ExternalAccessReconciler) pruneStaleNetworkPolicies(
+	ctx context.Context,
+	externalaccess *vtkiov1alpha1.ExternalAccess,
+	desired []vtkiov1alpha1.Netpol,
+) error {
+	desiredSet := make(map[string]struct{}, len(desired))
+	for _, np := range desired {
+		desiredSet[fmt.Sprintf("%s/%s", np.Namespace, np.Name)] = struct{}{}
+	}
+	selector, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
+		MatchLabels: map[string]string{
+			ExternalAccessOwnerLabel: externalaccess.Name,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create selector for stale netpol pruning: %w", err)
+	}
+	ownedNetPols := &networkingv1.NetworkPolicyList{}
+	if err := r.List(ctx, ownedNetPols, &client.ListOptions{LabelSelector: selector, Namespace: externalaccess.Namespace}); err != nil {
+		return fmt.Errorf("failed to list owned NetworkPolicies for pruning: %w", err)
+	}
+	for i := range ownedNetPols.Items {
+		netpol := &ownedNetPols.Items[i]
+		if !metav1.IsControlledBy(netpol, externalaccess) {
+			continue
+		}
+		key := fmt.Sprintf("%s/%s", netpol.Namespace, netpol.Name)
+		if _, keep := desiredSet[key]; keep {
+			continue
+		}
+		if err := r.Delete(ctx, netpol); err != nil && !k8serrors.IsNotFound(err) {
+			logger.Logger.Error("Failed to delete stale NetworkPolicy", slog.Any("error", err), "netpol", netpol.Name)
+			return err
+		}
+		logger.Logger.Debug("Deleted stale NetworkPolicy no longer matching ExternalAccess spec", "netpol", netpol.Name)
 	}
 	return nil
 }
